@@ -1,3 +1,37 @@
+// Inspect only authentication fields supplied by the reader. No network validation.
+function authentication(headers, method) {
+  const lines = headers.replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/);
+  const values = [];
+  const result = new RegExp('(?:^|[;\\s])' + method + '\\s*=\\s*([a-z]+)\\b', 'ig');
+  for (const line of lines) {
+    if (/^Authentication-Results:/i.test(line)) {
+      for (const match of line.matchAll(result)) values.push(match[1].toLowerCase());
+    }
+    if (method === 'spf') {
+      const match = /^Received-SPF:\s*([a-z]+)/i.exec(line);
+      if (match) values.push(match[1].toLowerCase());
+    }
+  }
+  return values;
+}
+
+function hasLookalike({ sender, headers, body }) {
+  const from = headers.match(/^From:[^\r\n]*/im)?.[0] || '';
+  const domains = Array.from((sender + ' ' + from).matchAll(/@([a-z0-9.-]+)/ig), m => m[1]);
+  for (const link of body.match(/https?:\/\/[^\s<>"']+/ig) || []) {
+    try { domains.push(new URL(link).hostname); } catch { /* Ignore malformed URLs. */ }
+  }
+  return domains.some(host => host.toLowerCase().split('.').some(label =>
+    /^(?:paypa1|g0[o0]gle|go0gle|micros0ft|app1e|netf1ix)(?:-|$)/.test(label) ||
+    /^(?:paypal|google|microsoft|apple|github|amazon|netflix)-[a-z0-9]/.test(label) ||
+    /^[a-z]+-(?:secure|login|verify|account|update)$/.test(label)
+  ));
+}
+
+function totalScore(triggered) {
+  return Math.min(100, triggered.reduce((sum, rule) => sum + rule.weight, 0));
+}
+
 const CHECKS = [
   {
     id: 'spf',
@@ -5,19 +39,17 @@ const CHECKS = [
     weight: 20,
     sev: 'high',
     icon: '📛',
-    desc: 'SPF record check failed — the sending server is not authorised for this domain.',
-    run: ({ headers }) => /received-spf:\s*(fail|softfail)/i.test(headers)
+    desc: 'The supplied headers report SPF fail or softfail. Check your mail provider’s original results.',
+    run: ({ headers }) => authentication(headers, 'spf').some(v => v === 'fail' || v === 'softfail')
   },
   {
     id: 'dkim',
-    name: 'DKIM Invalid / Missing',
+    name: 'DKIM Failure',
     weight: 18,
     sev: 'high',
     icon: '🔑',
-    desc: 'DKIM signature failed or absent — email integrity cannot be confirmed.',
-    run: ({ headers }) =>
-      /dkim=fail/i.test(headers) ||
-      (headers.length > 10 && !/dkim-signature/i.test(headers))
+    desc: 'The supplied headers contain a DKIM failure. Missing fields alone are inconclusive.',
+    run: ({ headers }) => authentication(headers, 'dkim').includes('fail')
   },
   {
     id: 'dmarc',
@@ -25,8 +57,8 @@ const CHECKS = [
     weight: 18,
     sev: 'high',
     icon: '🚫',
-    desc: 'DMARC policy check failed — strong indicator of a spoofed sender.',
-    run: ({ headers }) => /dmarc=fail/i.test(headers)
+    desc: 'The supplied headers contain a reported DMARC failure. Confirm it with the receiving mail service.',
+    run: ({ headers }) => authentication(headers, 'dmarc').includes('fail')
   },
   {
     id: 'lookalike',
@@ -34,16 +66,8 @@ const CHECKS = [
     weight: 25,
     sev: 'high',
     icon: '🎭',
-    desc: 'Sender domain appears to impersonate a trusted brand.',
-    run: ({ sender, body }) => {
-      const text = (sender + ' ' + body).toLowerCase();
-      return [
-        /paypa[l1]-/i, /g[o0]{2}gle/i, /micros[o0]ft/i, /app[l1]e-/i,
-        /github-[a-z]/i, /amazon-[a-z]/i, /netf[l1]ix/i,
-        /[a-z]+-secure\./i, /[a-z]+-login\./i, /[a-z]+-verify\./i,
-        /[a-z]+-account\./i, /[a-z]+-update\./i
-      ].some(p => p.test(text));
-    }
+    desc: 'A sender or link domain resembles a brand or uses a suspicious suffix. Verify it independently.',
+    run: hasLookalike
   },
   {
     id: 'urgency',
@@ -142,12 +166,13 @@ const CHECKS = [
 ];
 
 function verdict(score) {
-  if (score >= 70) return { label: 'Likely Phishing', icon: '🚨', color: 'var(--red)',    desc: 'Multiple strong indicators. Do not click any links or reply. Report and delete.' };
+  if (score >= 70) return { label: 'Likely Phishing', icon: '🚨', color: 'var(--red)',    desc: 'Leave links and attachments unopened. Report through a trusted channel.' };
   if (score >= 40) return { label: 'Suspicious',      icon: '⚠️',  color: 'var(--yellow)', desc: 'Several warning signs. Verify through official channels before doing anything.' };
-  if (score >= 15) return { label: 'Low Risk',         icon: '🔎',  color: 'var(--cyan)',   desc: 'Minor indicators found. Probably fine, but double-check the sender.' };
-  return                  { label: 'Looks Clean',      icon: '🛡️',  color: 'var(--green)',  desc: 'Nothing suspicious detected. Stay cautious with unexpected emails regardless.' };
+  if (score >= 15) return { label: 'Low Risk',         icon: '🔎',  color: 'var(--cyan)',   desc: 'Some indicators were found. Verify unexpected requests through a trusted channel.' };
+  return                  { label: 'Looks Clean',      icon: '🛡️',  color: 'var(--green)',  desc: 'Few or no indicators detected. This does not prove that the email is safe.' };
 }
 
+let lastReport='';
 function analyse() {
   const body    = document.getElementById('body').value.trim();
   const headers = document.getElementById('headers').value.trim();
@@ -156,31 +181,51 @@ function analyse() {
   if (!body) {
     const ta = document.getElementById('body');
     ta.style.borderColor = 'var(--red)';
+    document.getElementById('notice').textContent = 'Enter the message to review first.';
     ta.focus();
     setTimeout(() => ta.style.borderColor = '', 1800);
     return;
   }
 
   const input = { body, headers, sender };
-  const hit = [], miss = [];
+  const hit = [], miss = [], unknown = [];
 
   for (const c of CHECKS) {
-    (c.run(input) ? hit : miss).push(c);
+    if (['spf','dkim','dmarc'].includes(c.id) &&
+        !authentication(headers, c.id).some(v => ['fail','softfail','pass'].includes(v))) {
+      unknown.push(c);
+    } else if (c.id === 'replyto' && (!/^from:.*@/im.test(headers) || !/^reply-to:.*@/im.test(headers))) {
+      unknown.push(c);
+    } else {
+      (c.run(input) ? hit : miss).push(c);
+    }
   }
 
-  const score = Math.min(hit.reduce((s, c) => s + c.weight, 0), 100);
+  const score = totalScore(hit);
   const v = verdict(score);
 
-  render(score, v, hit, miss);
+  lastReport=reportText(score,v,hit,unknown);
+  const sum=hit.reduce((n,c)=>n+c.weight,0);
+  document.getElementById('math').textContent = hit.length + ' of 11 rules triggered · ' + unknown.length +
+    ' unknown · ' + sum + ' points' + (sum>100 ? ' capped at 100' : '') + '. This score is not a probability.';
+  render(score, v, hit, miss, unknown);
+  document.getElementById('verdict').focus();
 }
 
-function render(score, v, hit, miss) {
+let ringTimer, countTimer;
+function stopAnimation() {
+  clearTimeout(ringTimer);
+  clearInterval(countTimer);
+}
+
+function render(score, v, hit, miss, unknown) {
+  stopAnimation();
   document.getElementById('inputView').classList.add('hidden');
   document.getElementById('resultsView').classList.remove('hidden');
 
   // score ring  (circumference = 2π × 42 ≈ 264)
   const ring = document.getElementById('ringFill');
-  setTimeout(() => {
+  ringTimer = setTimeout(() => {
     ring.style.strokeDashoffset = 264 - (score / 100) * 264;
     ring.style.stroke = v.color;
   }, 60);
@@ -188,12 +233,13 @@ function render(score, v, hit, miss) {
   // counter
   const el = document.getElementById('scoreNum');
   el.style.color = v.color;
+  el.textContent = '0';
   let n = 0;
   const step = Math.max(1, Math.ceil(score / 40));
-  const t = setInterval(() => {
+  countTimer = setInterval(() => {
     n = Math.min(n + step, score);
     el.textContent = n;
-    if (n >= score) clearInterval(t);
+    if (n >= score) clearInterval(countTimer);
   }, 18);
 
   document.getElementById('verdictIcon').textContent  = v.icon;
@@ -221,21 +267,25 @@ function render(score, v, hit, miss) {
   // all indicators
   const allList = document.getElementById('allList');
   allList.innerHTML = '';
-  [...hit, ...miss].forEach((c, i) => {
+  [...hit, ...miss, ...unknown].forEach((c, i) => {
     const isHit = hit.includes(c);
+    const state = isHit ? 'hit' : unknown.includes(c) ? 'unknown' : 'clear';
     const row = document.createElement('div');
     row.className = 'ind-row';
     row.style.animationDelay = `${i * 0.025}s`;
     row.innerHTML = `
-      <div class="dot ${isHit ? 'hit' : 'clear'}"></div>
+      <div class="dot ${state}"></div>
       <span class="ind-name">${c.icon} ${c.name}</span>
-      <span class="ind-pts">+${c.weight}pt</span>
-      <span class="tag ${isHit ? 'hit' : 'clear'}">${isHit ? 'triggered' : 'clear'}</span>`;
+      <span class="ind-pts">${isHit ? "+" + c.weight : "0"}pt</span>
+      <span class="tag ${state}">${isHit ? 'triggered' : state === 'unknown' ? 'unknown' : 'no flag'}</span>`;
     allList.appendChild(row);
   });
 }
 
 function reset() {
+  stopAnimation();
+  lastReport='';
+  document.getElementById('notice').textContent = '';
   document.getElementById('body').value    = '';
   document.getElementById('headers').value = '';
   document.getElementById('sender').value  = '';
@@ -244,3 +294,4 @@ function reset() {
   document.getElementById('ringFill').style.strokeDashoffset = '264';
   document.getElementById('scoreNum').textContent = '0';
 }
+
