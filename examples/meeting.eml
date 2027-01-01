@@ -1,0 +1,25 @@
+From: Kai <kai@example.org>
+To: Dev <dev@example.org>
+Subject: Meeting reminder
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: quoted-printable
+
+Meet at the Caf=C3=A9 at noon.
+--inner
+Content-Type: text/html
+
+<p>Alternative markup</p>
+--inner--
+--outer
+Content-Disposition: attachment; filename="notes.txt"
+Content-Type: text/plain
+
+Extra notes
+--outer--

@@ -1,6 +1,51 @@
 'use strict';
 
 // Never render imported markup. Accept only ordinary UTF-8 or ASCII plain text.
+// Pick a single inline text body. Never open links, render HTML or decode attachments.
+function readablePart(fields, body, depth=0, budget={count:0}) {
+  if (++budget.count > 64 || depth > 5) throw Error('This email is too complex. Paste its visible text.');
+  const field = name => fields.split('\n').find(s=>s.toLowerCase().startsWith(name+':'))?.slice(name.length+1).trim() || '';
+  const type=field('content-type')||'text/plain';
+  const disposition=field('content-disposition');
+  if (/^attachment\b/i.test(disposition) || /;\s*(?:file)?name\*?\s*=/i.test(type+';'+disposition)) return null;
+  if (/^multipart\/(alternative|related|mixed)\b/i.test(type)) {
+    const match=type.match(/;\s*boundary\s*=\s*(?:"([^"]+)"|([^;\s]+))/i);
+    const boundary=match?.[1]||match?.[2];
+    if (!boundary || boundary.length>70) return null;
+    const marker='--'+boundary;
+    let part=null, result=null;
+    for (const line of body.split('\n')) {
+      const delimiter=line.trimEnd();
+      if (delimiter!==marker && delimiter!==marker+'--') {
+        if(part && !result) part.push(line);
+        continue;
+      }
+      if (part && !result) {
+        const raw=part.join('\n');
+        const at=raw.startsWith('\n')?0:raw.indexOf('\n\n');
+        if(at>=0) result=readablePart(raw.slice(0,at).replace(/\n[ \t]+/g,' '),raw.slice(at+(at?2:1)),depth+1,budget);
+      }
+      if(delimiter===marker+'--') return result;
+      part=[];
+    }
+    return null;
+  }
+  if (!/^text\/plain(?:\s*;|$)/i.test(type)) return null;
+  const charset=type.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1] || 'utf-8';
+  if(!/^(utf-?8|us-ascii|ascii)$/i.test(charset)) return null;
+  const encoding=(field('content-transfer-encoding')||'7bit').toLowerCase();
+  try {
+    if (encoding==='base64' || encoding==='quoted-printable') {
+      if (encoding==='quoted-printable' && /=(?!\n|[a-f0-9]{2})|[^\x00-\x7f]/i.test(body)) return null;
+      const bytes=encoding==='base64' ? atob(body.replace(/\s/g,'')) :
+        body.replace(/=\n/g,'').replace(/=([a-f0-9]{2})/gi,(_,hex)=>String.fromCharCode(parseInt(hex,16)));
+      body=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes,c=>c.charCodeAt(0)));
+    } else if (!['7bit','8bit'].includes(encoding)) return null;
+  } catch { return null; }
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]/.test(body)) return null;
+  return body.replace(/\r\n?/g,'\n').trim()||null;
+}
+
 function parseMail(raw, eml) {
   const text = raw.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
   if (!text.trim() || text.includes('\0') || text.includes('\uFFFD'))
@@ -10,13 +55,8 @@ function parseMail(raw, eml) {
   if (split < 1) throw Error('This email is missing a header or message. Paste the visible text instead.');
   const headers = text.slice(0,split);
   const fields = headers.replace(/\n[ \t]+/g,' ');
-  const body = text.slice(split + 2).trim();
-  const type = fields.match(/^content-type:\s*([^\n]*)/im)?.[1] || 'text/plain';
-  const encoding = fields.match(/^content-transfer-encoding:\s*([^\n]*)/im)?.[1].trim() || '7bit';
-  const charset = type.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1] || 'utf-8';
-  if (!/^text\/plain(?:\s*;|\s*$)/i.test(type) || !/^(7bit|8bit)$/i.test(encoding) ||
-      !/^(utf-?8|us-ascii|ascii)$/i.test(charset) || !body || /^content-disposition:\s*attachment/im.test(fields))
-    throw Error('Use a plain-text email. For HTML, multipart or encoded mail, paste only the visible text and headers.');
+  const body=readablePart(fields,text.slice(split+2));
+  if(!body) throw Error('No supported inline plain text found. Paste the visible message and headers instead.');
   return { headers, body, sender:fields.match(/^from:[ \t]*([^\n]*)/im)?.[1].trim() || '' };
 }
 
@@ -48,6 +88,7 @@ if (typeof document !== 'undefined') {
     fill(examples[button.dataset.sample]);
     notice('Fictional sample loaded. You can edit it before analysing.');
   };
+  for (const id of ['body','headers','sender']) $(id).addEventListener('input',()=>{serial++;});
   $('load').onclick=()=>$('mailFile').click();
   $('mailFile').onchange=async event=>{
     const file=event.target.files[0];
@@ -59,8 +100,8 @@ if (typeof document !== 'undefined') {
       const raw = await file.text();
       if (current!==serial) return;
       fill(parseMail(raw,/\.eml$/i.test(file.name)));
-      notice('Read on this device. Check the fields before analysing.');
-    } catch(e){ notice(e.message); }
+      notice('Only plain text is included. HTML and attachments are skipped. Check the fields before analysing.');
+    } catch(e){ if (current===serial) notice(e.message); }
   };
   $('edit').onclick=()=>{
     stopAnimation();

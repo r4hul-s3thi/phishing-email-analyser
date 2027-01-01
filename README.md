@@ -7,7 +7,7 @@ Review an email in your browser and see which of 11 warning signs contributed to
 ## Try it in a minute
 
 1. Click **Meeting sample**, then **Analyse Email**. The result has zero points. An absent Reply-To field stays unknown.
-2. Click **Edit message** and choose **Suspicious sample**. Review the reported authentication failures and the sender mismatch. The result is capped at 100.
+2. Click **Edit message**, choose **Suspicious sample** and run the analysis again. Review the reported authentication failures and the sender mismatch. The result is capped at 100.
 3. Click **Download redacted report**. The text file contains the assessment, triggered rules, weights and unknown results. It omits the message, sender, headers and URLs.
 4. Click **Check another email** to clear the inputs.
 
@@ -42,7 +42,20 @@ Each rule contributes at most once. For example, a generic greeting adds 8, two 
 
 Paste the email body and, if available, its raw headers and sender address. The authentication rules read results from the supplied headers. Those headers can be incomplete or misleading. PhishGuard does not query DNS, authenticate signatures or open attachments.
 
-The file reader accepts UTF-8 or ASCII `.txt` files and single-part plain-text `.eml` messages up to 512 KiB with 7-bit or 8-bit transfer encoding. For HTML, multipart or encoded messages, paste the visible text and original headers. Imported content stays text. The app neither renders message HTML nor follows email links.
+The file limit is **512 KiB**. Input stays on the device.
+
+| Format | What is analysed |
+| --- | --- |
+| Plain text | UTF-8 or ASCII content |
+| Single-part email | Inline plain text with 7-bit, 8-bit, quoted-printable or Base64 encoding |
+| Mixed, related or alternative email | First supported inline plain-text part, with the original outer headers |
+| HTML-only email | Paste the visible text and original headers manually |
+
+The reader skips attachments and HTML. If the HTML and plain-text versions differ, the result covers only the extracted text. The reader limits nesting to five levels and examines at most 64 parts.
+
+### Try a real file import
+
+Download [the fictional meeting email](examples/meeting.eml), choose **Import .eml or .txt** and inspect the fields. The decoded text contains “Café”. The HTML alternative and the attachment stay out of the analysis. The expected score is **0/100**.
 
 ## Develop and verify
 

@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const context = vm.createContext({ URL });
+const context = vm.createContext({ URL, atob, TextDecoder });
 const { checks, verdict } = vm.runInContext(
   fs.readFileSync(__dirname + '/analyser.js', 'utf8') + '\n;({ checks: CHECKS, verdict })', context
 );
@@ -57,4 +57,22 @@ test('export contains rule labels only and never includes source mail',()=>{
   const report=reportText(8,verdict(8),checks.filter(c=>c.run(sample)),[]);
   assert.ok(report.includes('Generic Greeting'));
   assert.ok(!report.includes(secret) && !report.includes('Dear customer'));
+});
+
+test('multipart fixture selects the decoded message without markup or attachments',()=>{
+  const mail=parseMail(fs.readFileSync(__dirname+'/examples/meeting.eml','utf8'),true);
+  assert.equal(mail.body,'Meet at the Café at noon.');
+  assert.deepEqual(flagged(mail.body,mail.headers,mail.sender),[]);
+  assert.equal(mail.sender,'Kai <kai@example.org>');
+});
+test('Base64, soft line breaks and invalid bytes',()=>{
+  const header='Content-Transfer-Encoding: ';
+  assert.equal(parseMail(header+'base64\n\nSGVsbG8=',true).body,'Hello');
+  assert.equal(parseMail(header+'quoted-printable\n\nco=\nffee',true).body,'coffee');
+  for(const raw of ['base64\n\n/w==','quoted-printable\n\n=00','quoted-printable\n\n=oops'])assert.throws(()=>parseMail(header+raw,true));
+});
+test('attachments before the body are skipped and incomplete multipart input is declined',()=>{
+  const raw='Content-Type: multipart/mixed; boundary=a\n\n--a\nContent-Type: text/plain; name=x\n\nIgnored\n--a\nContent-Type: text/plain\n\nVisible\n--a--';
+  assert.equal(parseMail(raw,true).body,'Visible');
+  assert.throws(()=>parseMail(raw.slice(0,-5),true));
 });
